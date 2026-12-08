@@ -50,6 +50,7 @@ import type { SshClient } from './ssh-client.ts'
 import { SshManagementDialog, SshWorkspaceBindingsDialog, type SshDialogTab } from './ssh-panel.tsx'
 import { RemoteWizard } from './wizard/add-remote.tsx'
 import { AddRootConfirm } from './add-root-confirm.tsx'
+import { AddRootManual } from './add-root-manual.tsx'
 import { RemoteRootMenu } from './remote-root-menu.tsx'
 import { Action, IconButton } from './panel-buttons.tsx'
 import { StatusLine } from './pending.tsx'
@@ -64,6 +65,23 @@ import type { RemoteCapabilitiesView, RemoteEndpointView, RemotesView } from '..
 
 /** Translate one key of this plugin's namespace. */
 export type Translate = (key: Key, params?: Record<string, unknown>) => string
+
+/**
+ * Whether a picker failure reports that the Host composes the browse-only
+ * directory picker, which cannot serve `uiWorkspace.pickDirectory()`.
+ *
+ * `dsh web` on Linux resolves to `browse` whenever no native chooser is
+ * available (no zenity/kdialog, or no servable display), and a browser reached
+ * from another machine cannot show a host chooser either. The native API answers
+ * `directory-picker/unavailable` there; every other failure keeps its existing
+ * error surface.
+ * @param error - the rejection from `uiWorkspace.pickDirectory()`.
+ * @returns true when the Host serves `browse` instead of `native`.
+ */
+export function isNativePickerUnavailable(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return /needs the native capability/i.test(message) || /directory-picker\/unavailable/i.test(message)
+}
 
 /** What the registered action receives from the plugin body. */
 export interface WorkspaceFoldersActionProps {
@@ -346,6 +364,10 @@ export function WorkspaceFoldersDialog(props: WorkspaceFoldersActionProps & { on
   const [addCandidate, setAddCandidate] = useState<string | undefined>(undefined)
   /** The `+` control's dropdown, only ever opened while the remote feature is on. */
   const [addMenuOpen, setAddMenuOpen] = useState(false)
+  /** The absolute-path fallback, opened when this Host serves only the browse picker. */
+  const [manualPathOpen, setManualPathOpen] = useState(false)
+  /** Set after the first capability refusal so later `+` clicks skip the failing RPC. */
+  const nativePickerUnavailable = useRef(false)
   /** The add-remote guided flow's open state. */
   const [remoteWizard, setRemoteWizard] = useState(false)
   /** The widening access change waiting on the confirmation's red button. */
@@ -430,7 +452,8 @@ export function WorkspaceFoldersDialog(props: WorkspaceFoldersActionProps & { on
       // dialog underneath it — the portaled dropdown and Modal bubble their
       // events through this dialog's React tree too.
       if (menuFor !== undefined || addMenuOpen || addCandidate !== undefined || remoteWizard
-        || upgradeFor !== undefined || cleanupFor !== undefined || sshDialog !== undefined || sshBindingsOpen) return
+        || upgradeFor !== undefined || cleanupFor !== undefined || sshDialog !== undefined || sshBindingsOpen
+        || manualPathOpen) return
       event.stopPropagation()
       props.onClose()
       return
@@ -441,7 +464,7 @@ export function WorkspaceFoldersDialog(props: WorkspaceFoldersActionProps & { on
     // React tree (like Escape above), and trapping here would yank focus to a
     // control behind the active confirmation.
     if (upgradeFor !== undefined || cleanupFor !== undefined || sshDialog !== undefined || sshBindingsOpen
-      || addCandidate !== undefined || remoteWizard) return
+      || addCandidate !== undefined || remoteWizard || manualPathOpen) return
     const dialog = dialogRef.current
     if (dialog === null) return
     const focusable = Array.from(
@@ -709,13 +732,31 @@ export function WorkspaceFoldersDialog(props: WorkspaceFoldersActionProps & { on
    * Open the composed picker and stage whatever it returns for the trust
    * dialog — the grant is named there, together with the access level, so a
    * dismissed picker or an uncomposed one stages nothing.
+   *
+   * A Host whose composed picker serves only `browse` cannot answer the native
+   * `pick` verb. That refusal opens the absolute-path fallback instead of the
+   * error surface: the same path the OS chooser would return is typed by the
+   * operator, and every step after it is unchanged. Native hosts (macOS and
+   * Windows Desktop) never take this branch.
    */
   const addViaPicker = useCallback(async () => {
     if (props.pickDirectory === undefined) return
+    if (nativePickerUnavailable.current) {
+      setState(previous => ({ ...previous, error: undefined }))
+      setManualPathOpen(true)
+      return
+    }
     let picked: string | null = null
     try {
       picked = await props.pickDirectory()
     } catch (error: unknown) {
+      if (isNativePickerUnavailable(error)) {
+        // Remember the capability so the next `+` opens the fallback directly.
+        nativePickerUnavailable.current = true
+        setState(previous => ({ ...previous, error: undefined }))
+        setManualPathOpen(true)
+        return
+      }
       setState(previous => ({ ...previous, error: asPanelError(error) }))
       return
     }
@@ -1251,6 +1292,19 @@ export function WorkspaceFoldersDialog(props: WorkspaceFoldersActionProps & { on
     </div>,
     document.body,
     )}
+    {/* The absolute-path fallback for a Host that composes only the browse
+        picker. Native choosers never reach this branch, so macOS and Windows
+        Desktop keep their OS dialog unchanged. */}
+    {manualPathOpen ? (
+      <AddRootManual
+        t={t}
+        onCancel={() => setManualPathOpen(false)}
+        onConfirm={path => {
+          setManualPathOpen(false)
+          setAddCandidate(path)
+        }}
+      />
+    ) : null}
     {/* The picked path's trust step: the grant is named here together with
         its access level, so only an explicit selection travels in the add. */}
     {addCandidate === undefined ? null : (

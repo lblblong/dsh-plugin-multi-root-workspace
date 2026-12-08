@@ -55,6 +55,8 @@ interface Harness {
    */
   setCatalog: (rows: readonly { id: string; mainView?: number }[]) => void
   setFailure: (failure: { code: string; message: string } | undefined) => void
+  /** Make picker calls reject with this failure until cleared. */
+  setPickFailure: (error?: Error) => void
   /** What the next `reveal` answers (the real host answers a `RevealedView`). */
   setRevealed: (value: unknown) => void
   /** What the remote section reads (and re-reads after add/remove). */
@@ -147,6 +149,8 @@ function mount(options: MountOptions = {}): Harness {
   let releaseGate: (() => void) | undefined
   let holdFor: string | undefined
   const picked: string | null = '/repos/picked'
+  /** When set, the next picker call rejects with this failure instead. */
+  let pickError: Error | undefined
   let remoteEnabledFlag = false
   const remoteListeners = new Set<() => void>()
   const remoteForm = {
@@ -276,7 +280,14 @@ function mount(options: MountOptions = {}): Harness {
     },
     get: (name: string) => {
       if (name === 'connection') return connection
-      if (name === 'uiWorkspace') return { pickDirectory: async () => picked }
+      if (name === 'uiWorkspace') {
+        return {
+          pickDirectory: async () => {
+            if (pickError !== undefined) throw pickError
+            return picked
+          },
+        }
+      }
       if (name === 'configForms') return options.remoteForm === true
         ? { get: (entryId: string) => entryId === 'multi-root-remote-tools' ? remoteForm : undefined }
         : undefined
@@ -310,6 +321,7 @@ function mount(options: MountOptions = {}): Harness {
       for (const listener of sessionListeners) listener()
     },
     setFailure: next => { failure = next },
+    setPickFailure: next => { pickError = next },
     setRevealed: next => { revealed = next },
     setRemotes: next => { remoteView = next },
     setSsh: next => { sshView = next },
@@ -907,6 +919,48 @@ describe('the panel dialog', () => {
       path: '/repos/picked',
     })
     await waitFor(() => { expect(screen.queryByRole('dialog', { name: `${NS}.panel.addTrustTitle` })).toBeNull() })
+  })
+
+  it('falls back to absolute-path entry when the Host serves only the browse picker', async () => {
+    const harness = mount()
+    harness.setPickFailure(new Error(
+      'directory picker failed: directoryPicker.pick needs the native capability; the composed picker serves "browse"',
+    ))
+    renderPanel(harness)
+    fireEvent.click(screen.getByRole('button', { name: /action.label/ }))
+    await waitFor(() => { expect(screen.getByText('/repos/payments')).toBeTruthy() })
+
+    fireEvent.click(screen.getByRole('button', { name: `${NS}.panel.add` }))
+    // The native refusal never reaches the error surface: it opens the path
+    // entry that stages the same absolute path the OS chooser would return.
+    const manual = await screen.findByRole('dialog', { name: `${NS}.panel.addManual` })
+    fireEvent.change(within(manual).getByRole('textbox'), { target: { value: '/repos/manual' } })
+    fireEvent.click(within(manual).getByRole('button', { name: `${NS}.panel.addConfirm` }))
+
+    const trust = await screen.findByRole('dialog', { name: `${NS}.panel.addTrustTitle` })
+    expect(within(trust).getByText('/repos/manual')).toBeTruthy()
+    fireEvent.click(within(trust).getByRole('button', { name: `${NS}.panel.addConfirm` }))
+    await waitFor(() => {
+      expect(harness.calls.find(call => call.endpoint === 'add')?.payload).toEqual({
+        sessionId: 'session-1',
+        path: '/repos/manual',
+      })
+    })
+  })
+
+  it('keeps a non-capability picker failure on the existing error surface', async () => {
+    const harness = mount()
+    harness.setPickFailure(new Error('directory picker failed: the native chooser crashed'))
+    renderPanel(harness)
+    fireEvent.click(screen.getByRole('button', { name: /action.label/ }))
+    await waitFor(() => { expect(screen.getByText('/repos/payments')).toBeTruthy() })
+
+    fireEvent.click(screen.getByRole('button', { name: `${NS}.panel.add` }))
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: `${NS}.panel.addManual` })).toBeNull()
+    })
+    // Nothing is staged: the failure never reaches the trust dialog.
+    expect(screen.queryByRole('dialog', { name: `${NS}.panel.addTrustTitle` })).toBeNull()
   })
 
   it('keeps the trust dialog open when the host rejects the add', async () => {
